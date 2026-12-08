@@ -1,7 +1,6 @@
 import os
 import sys
 import time
-import math
 from datetime import datetime, time as dtime
 from collections import deque
 from zoneinfo import ZoneInfo
@@ -10,8 +9,18 @@ import requests
 TZ = ZoneInfo("Asia/Taipei")
 
 # === 核心參數設定 ===
-# 預設監控清單（可透過環境變數 DAYTRADE_WATCHLIST 覆寫，格式：tse_2344.tw,tse_2303.tw）
 DEFAULT_WATCHLIST = "tse_2344.tw,tse_2303.tw,tse_2409.tw,tse_3037.tw"
+# 啟動通知用對照表（盤中收到 MIS 報價後也會自動以即時股名更新）
+STOCK_NAMES = {
+    "2330": "台積電",
+    "2303": "聯電",
+    "2344": "華邦電",
+    "2409": "友達",
+    "3037": "欣興",
+    "3481": "群創",
+    "6271": "同欣電",
+}
+
 POLL_SEC = 5
 STALE_SEC = 90
 START_TIME = dtime(9, 0)
@@ -25,6 +34,16 @@ FEE_TAX_RATE = 0.0025      # 手續費(約3.5折) + 當沖證交稅(0.15%) ≈ 0
 VOL_SURGE_RATIO = 1.5      # 1分K出量門檻：大於前3根均量 1.5 倍
 COOLDOWN_SEC = 600         # 同股同訊號冷卻 10 分鐘
 EMPTY_RESET_LIMIT = 6      # 連續 6 次空資料主動重取 MIS Cookie
+
+
+def extract_code(ex_ch: str) -> str:
+    """將 tse_2344.tw 或 otc_8069.tw 轉為純數字代號 2344 / 8069"""
+    s = ex_ch.strip()
+    if "_" in s:
+        s = s.split("_", 1)[1]
+    if "." in s:
+        s = s.split(".", 1)[0]
+    return s
 
 
 def get_webhook_url() -> str:
@@ -74,7 +93,8 @@ def calc_risk_plan(price: float) -> tuple[int, int, float]:
 class StockTracker:
     def __init__(self, ex_ch: str):
         self.ex_ch = ex_ch
-        self.name = ex_ch
+        self.code = extract_code(ex_ch)
+        self.name = STOCK_NAMES.get(self.code, "")
         self.prev_cum_vol = None
         self.vwap_pv = 0.0
         self.vwap_v = 0.0
@@ -89,11 +109,16 @@ class StockTracker:
         self.last_alert_ts = {"ENTRY": 0.0, "EXIT": 0.0}
 
     @property
+    def display_name(self) -> str:
+        return f"{self.code} {self.name}".strip()
+
+    @property
     def vwap(self) -> float:
         return self.vwap_pv / self.vwap_v if self.vwap_v > 0 else 0.0
 
     def update(self, name: str, price: float, cum_vol: int, ts: datetime) -> list[str]:
-        self.name = name
+        if name and name != self.ex_ch:
+            self.name = name.strip()
         alerts = []
 
         # 計算增量成交量（張）
@@ -169,13 +194,11 @@ class StockTracker:
         if not self._is_5m_bullish(c):
             return None
 
-        # 條件1：1分K 紅K轉強，且量能 > 前3根均量 1.5 倍
         prev3 = list(self.bars_1m)[-4:-1]
         avg_v3 = sum(b["v"] for b in prev3) / 3
         if not (c > o and avg_v3 > 0 and v >= avg_v3 * VOL_SURGE_RATIO):
             return None
 
-        # 條件2：剛經過量縮回測（前一根收黑或低點回測 1分K 20MA / 5分K 5MA 附近 0.5% 內）
         ma_ref = self._ma(self.bars_5m, 5) or self._ma(self.bars_1m, 20)
         if ma_ref is None or abs(l - ma_ref) / ma_ref > 0.005:
             return None
@@ -185,7 +208,7 @@ class StockTracker:
         self.last_alert_ts["ENTRY"] = now_ts
 
         return (
-            f"🟢 **【當沖多方轉強訊號】{self.name} ({self.ex_ch})**\n"
+            f"🟢 **【當沖多方轉強訊號】{self.display_name}**\n"
             f"⏰ 時間：{ts.strftime('%H:%M')} | 現價：**{c}** | VWAP：{self.vwap:.2f}\n"
             f"📊 訊號：5分K站穩多方 ＋ 1分K回測支撐出量轉強（量比 {v/avg_v3:.1f}x）\n"
             f"🛡️ 風控紅線（單日上限 -{DAILY_MAX_LOSS}）：建議上限 **{lots} 張**｜單筆預算 -{budget}｜硬停損參考 **{stop_price}**\n"
@@ -207,7 +230,7 @@ class StockTracker:
             self.in_alert_watch = False
             self.last_alert_ts["EXIT"] = now_ts
             return (
-                f"🔴 **【5分K 移動停利／轉弱警示】{self.name} ({self.ex_ch})**\n"
+                f"🔴 **【5分K 移動停利／轉弱警示】{self.display_name}**\n"
                 f"⏰ 時間：{ts.strftime('%H:%M')} | 5分K收盤：**{bar['c']}** ＜ 5分K 5MA ({ma5:.2f})\n"
                 f"📌 紀律提醒：依守則執行移動停利或檢視平倉，嚴禁凹單！"
             )
@@ -241,9 +264,10 @@ def run_monitor() -> None:
     got_any_data = False
     first_try_ts = None
 
+    watch_display = "、".join(t.display_name for t in trackers.values())
     post_discord(
         f"🔔 **台股當沖盤中監控啟動**\n"
-        f"監控標的：`{', '.join(ex_ch_list)}`\n"
+        f"監控標的：{watch_display}\n"
         f"單日風控紅線：**-{DAILY_MAX_LOSS} 元**（百元股限 1 張／50元以下限 2 槍）"
     )
 
@@ -297,7 +321,7 @@ def run_monitor() -> None:
             got_any_data = True
             code = f"{row.get('ex', 'tse')}_{row.get('c', '')}.tw"
             if code in trackers:
-                alerts = trackers[code].update(row.get("n", code), price, cum_vol, t_dt)
+                alerts = trackers[code].update(row.get("n", ""), price, cum_vol, t_dt)
                 for msg in alerts:
                     post_discord(msg)
 
@@ -306,7 +330,13 @@ def run_monitor() -> None:
 
 if __name__ == "__main__":
     if "--test" in sys.argv:
+        raw_list = os.getenv("DAYTRADE_WATCHLIST", DEFAULT_WATCHLIST)
+        watch_display = "、".join(StockTracker(x.strip()).display_name for x in raw_list.split(",") if x.strip())
         lots, budget, stop = calc_risk_plan(100.0)
-        post_discord(f"✅ **當沖監控測試訊息**：100元標的風控試算 → 上限 {lots} 張｜預算 -{budget}｜硬停損 {stop}")
+        post_discord(
+            f"✅ **當沖監控測試訊息**\n"
+            f"監控標的：{watch_display}\n"
+            f"100元標的風控試算 → 上限 {lots} 張｜預算 -{budget}｜硬停損 {stop}"
+        )
         sys.exit(0)
     run_monitor()
