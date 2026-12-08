@@ -1,0 +1,39 @@
+name: daytrade-alert
+
+on:
+  schedule:
+    # 週一至週五 UTC 00:15 = 台灣時間 08:15（啟動等待 09:00 開盤至 13:25）
+    - cron: "15 0 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "僅發送測試訊息到 Discord"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: daytrade-alert
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Run Daytrade Monitor
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          # 可自行修改或移至 Repository Variables 管理
+          DAYTRADE_WATCHLIST: "tse_2344.tw,tse_2303.tw,tse_2409.tw,tse_3037.tw"
+        run: |
+          if [ "${{ inputs.test }}" = "true" ]; then
+            python stock_daytrade_alert.py --test
+          else
+            python stock_daytrade_alert.py
+          fi
