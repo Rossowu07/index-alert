@@ -488,13 +488,19 @@ def fetch_mis(sess: requests.Session, ex_ch_list: list[str]) -> list[dict]:
     return r.json().get("msgArray", [])
 
 
+def normalize_side(raw_side: str) -> str:
+    """將「做多 / 放空」（或 long / short）統一轉為 'long' 或 'short'"""
+    s = (raw_side or "").strip().lower()
+    if s in ("放空", "空", "空單", "short"):
+        return "short"
+    return "long"
+
+
 def build_trackers() -> tuple[list[str], dict[str, StockTracker], str]:
     raw_list = os.getenv("DAYTRADE_WATCHLIST", DEFAULT_WATCHLIST)
     ex_ch_list = [normalize_ex_ch(x) for x in raw_list.split(",") if x.strip()]
 
-    pos_side = os.getenv("POS_SIDE", "long").strip().lower()
-    if pos_side not in ("long", "short"):
-        pos_side = "long"
+    pos_side = normalize_side(os.getenv("POS_SIDE", "做多"))
     pos_code = normalize_ex_ch(os.getenv("POS_CODE", ""))
     pos_price_str = os.getenv("POS_ENTRY_PRICE", "").strip()
     pos_lots_str = os.getenv("POS_LOTS", "1").strip()
@@ -511,9 +517,9 @@ def build_trackers() -> tuple[list[str], dict[str, StockTracker], str]:
             lots = max(int(float(pos_lots_str or "1")), 1)
             t = trackers[pos_code]
             t.set_position(entry_p, lots, pos_side)
-            side_tag = "空單（先賣後買）" if pos_side == "short" else "多單（先買後賣）"
+            side_tag = "放空" if pos_side == "short" else "做多"
             pos_summary = (
-                f"\n🎯 **已啟用{side_tag}持倉監控**：{t.display_name}｜進場 **{entry_p}** × **{t.pos_lots} 張**\n"
+                f"\n🎯 **已啟用【{side_tag}】持倉監控**：{t.display_name}｜進場 **{entry_p}** × **{t.pos_lots} 張**\n"
                 f"   ├ 🚨 硬停損參考：**{t.pos_stop_price}**（預算 -{t.pos_budget}）\n"
                 f"   └ 💰 1.5% 停利：**{t.pos_tp1_price}**（保本價 {t.pos_breakeven}）"
             )
