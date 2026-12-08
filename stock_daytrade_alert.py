@@ -10,7 +10,6 @@ TZ = ZoneInfo("Asia/Taipei")
 
 # === 核心參數設定 ===
 DEFAULT_WATCHLIST = "tse_2344.tw,tse_2303.tw,tse_2409.tw,tse_3037.tw"
-# 啟動通知用對照表（盤中收到 MIS 報價後也會自動以即時股名更新）
 STOCK_NAMES = {
     "2330": "台積電",
     "2303": "聯電",
@@ -37,13 +36,22 @@ EMPTY_RESET_LIMIT = 6      # 連續 6 次空資料主動重取 MIS Cookie
 
 
 def extract_code(ex_ch: str) -> str:
-    """將 tse_2344.tw 或 otc_8069.tw 轉為純數字代號 2344 / 8069"""
     s = ex_ch.strip()
     if "_" in s:
         s = s.split("_", 1)[1]
     if "." in s:
         s = s.split(".", 1)[0]
     return s
+
+
+def normalize_ex_ch(raw_code: str) -> str:
+    """將 2344 轉為 tse_2344.tw；若已帶 tse_/otc_ 前綴則保留"""
+    s = raw_code.strip()
+    if not s:
+        return ""
+    if "_" in s and s.endswith(".tw"):
+        return s
+    return f"tse_{s}.tw"
 
 
 def get_webhook_url() -> str:
@@ -74,14 +82,18 @@ def post_discord(content: str) -> None:
             time.sleep(2)
 
 
-def calc_risk_plan(price: float) -> tuple[int, int, float]:
+def calc_risk_plan(price: float, custom_lots: int | None = None) -> tuple[int, int, float]:
     """依單日 -1,500 元紅線反推建議張數、單筆停損預算與硬停損價"""
-    if price >= 80:
-        lots, budget = 1, DAILY_MAX_LOSS          # 百元級距：1槍制 (-1,500)
-    elif price >= 40:
-        lots, budget = 1, DAILY_MAX_LOSS // 2     # 中價位：2槍制 (-750)
+    if custom_lots is not None:
+        lots = max(custom_lots, 1)
+        budget = DAILY_MAX_LOSS if (price * lots >= 80) else DAILY_MAX_LOSS // 2
     else:
-        lots, budget = 2, DAILY_MAX_LOSS // 2     # 低價位：2槍制 (-750)
+        if price >= 80:
+            lots, budget = 1, DAILY_MAX_LOSS
+        elif price >= 40:
+            lots, budget = 1, DAILY_MAX_LOSS // 2
+        else:
+            lots, budget = 2, DAILY_MAX_LOSS // 2
 
     notional = price * 1000 * lots
     cost = notional * FEE_TAX_RATE
@@ -105,8 +117,25 @@ class StockTracker:
         self.cur_5m = None
         self.bars_5m = deque(maxlen=60)
 
+        # 持倉監控狀態
+        self.pos_entry: float | None = None
+        self.pos_lots: int = 0
+        self.pos_budget: int = DAILY_MAX_LOSS
+        self.pos_stop_price: float = 0.0
+        self.pos_tp1_price: float = 0.0
+        self.pos_breakeven: float = 0.0
+        self.tp1_notified = False
+        self.stop_notified = False
+
         self.in_alert_watch = False
         self.last_alert_ts = {"ENTRY": 0.0, "EXIT": 0.0}
+
+    def set_position(self, entry_price: float, lots: int) -> None:
+        self.pos_entry = entry_price
+        self.pos_lots, self.pos_budget, self.pos_stop_price = calc_risk_plan(entry_price, lots)
+        self.pos_tp1_price = round(entry_price * 1.015, 2)
+        self.pos_breakeven = round(entry_price * 1.003, 2)
+        self.in_alert_watch = True
 
     @property
     def display_name(self) -> str:
@@ -121,18 +150,19 @@ class StockTracker:
             self.name = name.strip()
         alerts = []
 
+        # 1. 指定持倉即時價位風控檢查（每 5 秒）
+        if self.pos_entry is not None:
+            alerts.extend(self._check_position_realtime(price, ts))
+
         # 計算增量成交量（張）
-        if self.prev_cum_vol is None:
-            delta_vol = 0
-        else:
-            delta_vol = max(cum_vol - self.prev_cum_vol, 0)
+        delta_vol = 0 if self.prev_cum_vol is None else max(cum_vol - self.prev_cum_vol, 0)
         self.prev_cum_vol = cum_vol
 
         if delta_vol > 0:
             self.vwap_pv += price * delta_vol
             self.vwap_v += delta_vol
 
-        # --- 1分K 聚合 ---
+        # 2. 1分K 聚合與進場訊號檢查
         m1_key = ts.strftime("%H:%M")
         if self.cur_1m is None:
             self.cur_1m = {"k": m1_key, "o": price, "h": price, "l": price, "c": price, "v": delta_vol}
@@ -149,7 +179,7 @@ class StockTracker:
             self.cur_1m["c"] = price
             self.cur_1m["v"] += delta_vol
 
-        # --- 5分K 聚合 ---
+        # 3. 5分K 聚合與移動停利檢查
         m5_bucket = (ts.minute // 5) * 5
         m5_key = f"{ts.hour:02d}:{m5_bucket:02d}"
         if self.cur_5m is None:
@@ -167,6 +197,33 @@ class StockTracker:
             self.cur_5m["c"] = price
             self.cur_5m["v"] += delta_vol
 
+        return alerts
+
+    def _check_position_realtime(self, price: float, ts: datetime) -> list[str]:
+        alerts = []
+        gross_pnl = (price - self.pos_entry) * 1000 * self.pos_lots
+        fee_tax = (self.pos_entry + price) * 500 * self.pos_lots * FEE_TAX_RATE
+        net_pnl = round(gross_pnl - fee_tax)
+
+        # 觸及硬停損紅線
+        if not self.stop_notified and (price <= self.pos_stop_price or net_pnl <= -self.pos_budget):
+            self.stop_notified = True
+            alerts.append(
+                f"🔴 **【觸及硬停損紅線】{self.display_name}**\n"
+                f"⏰ 時間：{ts.strftime('%H:%M:%S')} | 現價：**{price}**（進場 {self.pos_entry} × {self.pos_lots} 張）\n"
+                f"💸 預估淨損益：**{net_pnl:+,} 元**（已觸及單筆停損預算 -{self.pos_budget} 元）\n"
+                f"🛑 **紀律執行**：立刻確認停損平倉！若今日累計虧損達 -{DAILY_MAX_LOSS} 元請直接關機。"
+            )
+
+        # 觸及 +1.5% 分批停利
+        if not self.tp1_notified and price >= self.pos_tp1_price:
+            self.tp1_notified = True
+            alerts.append(
+                f"🟡 **【達 +1.5% 停利目標】{self.display_name}**\n"
+                f"⏰ 時間：{ts.strftime('%H:%M:%S')} | 現價：**{price}**（進場 {self.pos_entry} × {self.pos_lots} 張）\n"
+                f"💰 預估淨獲利：**+{net_pnl:,} 元**\n"
+                f"📌 **紀律提醒**：2 張以上可先出一半鎖利，剩餘部位停損移至保本價 **{self.pos_breakeven}**，切回 5分K 守 5MA！"
+            )
         return alerts
 
     def _ma(self, bars: deque, n: int) -> float | None:
@@ -208,11 +265,11 @@ class StockTracker:
         self.last_alert_ts["ENTRY"] = now_ts
 
         return (
-            f"🟢 **【當沖多方轉強訊號】{self.display_name}**\n"
+            f"🟢 **【符合進場訊號】{self.display_name}**\n"
             f"⏰ 時間：{ts.strftime('%H:%M')} | 現價：**{c}** | VWAP：{self.vwap:.2f}\n"
             f"📊 訊號：5分K站穩多方 ＋ 1分K回測支撐出量轉強（量比 {v/avg_v3:.1f}x）\n"
             f"🛡️ 風控紅線（單日上限 -{DAILY_MAX_LOSS}）：建議上限 **{lots} 張**｜單筆預算 -{budget}｜硬停損參考 **{stop_price}**\n"
-            f"📌 紀律提醒：成交 30 秒內掛觸價停損，獲利後切回 **5分K** 守 5MA，勿看 1分K 亂跑！"
+            f"📌 紀律提醒：成交 30 秒內掛觸價停損，獲利後切回 **5分K** 守 5MA！"
         )
 
     def _check_5m_exit(self, bar: dict, ts: datetime) -> str | None:
@@ -227,10 +284,11 @@ class StockTracker:
             return None
 
         if bar["c"] < ma5:
-            self.in_alert_watch = False
+            if self.pos_entry is None:
+                self.in_alert_watch = False
             self.last_alert_ts["EXIT"] = now_ts
             return (
-                f"🔴 **【5分K 移動停利／轉弱警示】{self.display_name}**\n"
+                f"🟠 **【5分K 移動停利／轉弱警示】{self.display_name}**\n"
                 f"⏰ 時間：{ts.strftime('%H:%M')} | 5分K收盤：**{bar['c']}** ＜ 5分K 5MA ({ma5:.2f})\n"
                 f"📌 紀律提醒：依守則執行移動停利或檢視平倉，嚴禁凹單！"
             )
@@ -254,11 +312,39 @@ def fetch_mis(sess: requests.Session, ex_ch_list: list[str]) -> list[dict]:
     return r.json().get("msgArray", [])
 
 
-def run_monitor() -> None:
+def build_trackers() -> tuple[list[str], dict[str, StockTracker], str]:
     raw_list = os.getenv("DAYTRADE_WATCHLIST", DEFAULT_WATCHLIST)
-    ex_ch_list = [x.strip() for x in raw_list.split(",") if x.strip()]
-    trackers = {code: StockTracker(code) for code in ex_ch_list}
+    ex_ch_list = [normalize_ex_ch(x) for x in raw_list.split(",") if x.strip()]
 
+    pos_code = normalize_ex_ch(os.getenv("POS_CODE", ""))
+    pos_price_str = os.getenv("POS_ENTRY_PRICE", "").strip()
+    pos_lots_str = os.getenv("POS_LOTS", "1").strip()
+
+    if pos_code and pos_code not in ex_ch_list:
+        ex_ch_list.append(pos_code)
+
+    trackers = {code: StockTracker(code) for code in ex_ch_list}
+    pos_summary = ""
+
+    if pos_code and pos_price_str:
+        try:
+            entry_p = float(pos_price_str)
+            lots = int(pos_lots_str or "1")
+            t = trackers[pos_code]
+            t.set_position(entry_p, lots)
+            pos_summary = (
+                f"\n🎯 **已啟用指定持倉監控**：{t.display_name}｜進場 **{entry_p}** × **{t.pos_lots} 張**\n"
+                f"   ├ 硬停損參考：**{t.pos_stop_price}**（預算 -{t.pos_budget}）\n"
+                f"   └ +1.5% 停利：**{t.pos_tp1_price}**（保本價 {t.pos_breakeven}）"
+            )
+        except ValueError:
+            pos_summary = "\n⚠️ 持倉參數格式錯誤，已略過持倉監控（僅維持觀察清單監控）。"
+
+    return ex_ch_list, trackers, pos_summary
+
+
+def run_monitor() -> None:
+    ex_ch_list, trackers, pos_summary = build_trackers()
     sess = create_mis_session()
     empty_streak = 0
     got_any_data = False
@@ -267,8 +353,9 @@ def run_monitor() -> None:
     watch_display = "、".join(t.display_name for t in trackers.values())
     post_discord(
         f"🔔 **台股當沖盤中監控啟動**\n"
-        f"監控標的：{watch_display}\n"
+        f"監控標的（進場訊號）：{watch_display}\n"
         f"單日風控紅線：**-{DAILY_MAX_LOSS} 元**（百元股限 1 張／50元以下限 2 槍）"
+        f"{pos_summary}"
     )
 
     while True:
@@ -330,13 +417,14 @@ def run_monitor() -> None:
 
 if __name__ == "__main__":
     if "--test" in sys.argv:
-        raw_list = os.getenv("DAYTRADE_WATCHLIST", DEFAULT_WATCHLIST)
-        watch_display = "、".join(StockTracker(x.strip()).display_name for x in raw_list.split(",") if x.strip())
+        _, trackers, pos_summary = build_trackers()
+        watch_display = "、".join(t.display_name for t in trackers.values())
         lots, budget, stop = calc_risk_plan(100.0)
         post_discord(
             f"✅ **當沖監控測試訊息**\n"
             f"監控標的：{watch_display}\n"
             f"100元標的風控試算 → 上限 {lots} 張｜預算 -{budget}｜硬停損 {stop}"
+            f"{pos_summary}"
         )
         sys.exit(0)
     run_monitor()
