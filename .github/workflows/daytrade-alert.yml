@@ -2,35 +2,19 @@ name: daytrade-alert
 
 on:
   schedule:
-    # 週一至週五 UTC 00:15 = 台灣時間 08:15（自動啟動觀察清單進場訊號監控）
+    # 週一至週五 UTC 00:15 = 台灣時間 08:15（自動啟動觀察清單＋Google Sheets 持倉熱同步）
     - cron: "15 0 * * 1-5"
   workflow_dispatch:
     inputs:
       test:
-        description: "僅發送測試訊息到 Discord"
+        description: "僅發送測試訊息並檢查 Google Sheets 連線"
         required: false
         default: false
         type: boolean
-      pos_code:
-        description: "【選填】已進場股票代號（例：2344；上櫃請填 otc_8069.tw）"
-        required: false
-        default: ""
-        type: string
-      entry_price:
-        description: "【選填】你的進場成交價（例：105.5）"
-        required: false
-        default: ""
-        type: string
-      lots:
-        description: "【選填】進場張數（預設 1）"
-        required: false
-        default: "1"
-        type: string
 
 concurrency:
   group: daytrade-alert
-  # 盤中手動輸入進場價時，立刻取代原本 08:15 啟動的監控，不排隊等待
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   monitor:
@@ -41,14 +25,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install requests
+      - run: pip install requests gspread google-auth
       - name: Run Daytrade Monitor
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          GCP_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          SHEET_URL: ${{ secrets.SHEET_URL }}
           DAYTRADE_WATCHLIST: "tse_2344.tw,tse_2303.tw,tse_2409.tw,tse_3037.tw"
-          POS_CODE: ${{ inputs.pos_code }}
-          POS_ENTRY_PRICE: ${{ inputs.entry_price }}
-          POS_LOTS: ${{ inputs.lots }}
         run: |
           if [ "${{ inputs.test }}" = "true" ]; then
             python stock_daytrade_alert.py --test
