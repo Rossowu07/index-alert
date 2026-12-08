@@ -30,7 +30,8 @@ NODATA_WAIT_SEC = 120
 # 風控與訊號參數
 DAILY_MAX_LOSS = 1500
 FEE_TAX_RATE = 0.0025      # 手續費(約3.5折) + 當沖證交稅(0.15%) ≈ 0.25%
-VOL_SURGE_RATIO = 1.5      # 1分K出量門檻：大於前3根均量 1.5 倍
+VOL_SURGE_RATIO = 1.5      # 1分K一般出量門檻：大於前3根均量 1.5 倍
+VOL_SPIKE_RATIO = 2.0      # 1分K急拉爆量門檻：大於前3根均量 2.0 倍
 COOLDOWN_SEC = 600         # 同股同訊號冷卻 10 分鐘
 EMPTY_RESET_LIMIT = 6      # 連續 6 次空資料主動重取 MIS Cookie
 
@@ -128,7 +129,12 @@ class StockTracker:
         self.stop_notified = False
 
         self.in_alert_watch = False
-        self.last_alert_ts = {"ENTRY": 0.0, "EXIT": 0.0}
+        self.last_alert_ts = {
+            "ENTRY": 0.0,
+            "SPIKE": 0.0,
+            "VWAP_BREAK": 0.0,
+            "EXIT": 0.0,
+        }
 
     def set_position(self, entry_price: float, lots: int) -> None:
         self.pos_entry = entry_price
@@ -147,6 +153,9 @@ class StockTracker:
     def vwap(self) -> float:
         return self.vwap_pv / self.vwap_v if self.vwap_v > 0 else 0.0
 
+    def _cooldown_ok(self, key: str, ts: datetime) -> bool:
+        return (ts.timestamp() - self.last_alert_ts[key]) >= COOLDOWN_SEC
+
     def update(self, name: str, price: float, cum_vol: int, ts: datetime) -> list[str]:
         if name and name != self.ex_ch:
             self.name = name.strip()
@@ -164,7 +173,7 @@ class StockTracker:
             self.vwap_pv += price * delta_vol
             self.vwap_v += delta_vol
 
-        # 2. 1分K 聚合與進場訊號檢查
+        # 2. 1分K 聚合與三種盤中動能/進場訊號檢查
         m1_key = ts.strftime("%H:%M")
         if self.cur_1m is None:
             self.cur_1m = {"k": m1_key, "o": price, "h": price, "l": price, "c": price, "v": delta_vol}
@@ -172,9 +181,14 @@ class StockTracker:
             closed_1m = self.cur_1m
             self.bars_1m.append(closed_1m)
             self.cur_1m = {"k": m1_key, "o": price, "h": price, "l": price, "c": price, "v": delta_vol}
-            msg = self._check_1m_entry(closed_1m, ts)
-            if msg:
-                alerts.append(msg)
+
+            for msg in (
+                self._check_1m_entry(closed_1m, ts),
+                self._check_volume_spike(closed_1m, ts),
+                self._check_vwap_breakout(closed_1m, ts),
+            ):
+                if msg:
+                    alerts.append(msg)
         else:
             self.cur_1m["h"] = max(self.cur_1m["h"], price)
             self.cur_1m["l"] = min(self.cur_1m["l"], price)
@@ -222,7 +236,7 @@ class StockTracker:
                 f"🟡 **【達 +1.5% 停利目標】{self.display_name}**\n"
                 f"⏰ 時間：{ts.strftime('%H:%M:%S')} | 現價：**{price}**（進場 {self.pos_entry} × {self.pos_lots} 張）\n"
                 f"💰 預估淨獲利：**+{net_pnl:,} 元**\n"
-                f"📌 **紀律提醒**：2 張以上可先出一半鎖利，剩餘部位停損移至保本價 **{self.pos_breakeven}**，切回 5分K 守 5MA！"
+                f"📌 **紀律提醒**：2 張以上先出一半鎖利，剩餘部位停損移至保本價 **{self.pos_breakeven}**，切回 5分K 守 5MA！"
             )
         return alerts
 
@@ -230,6 +244,12 @@ class StockTracker:
         if len(bars) < n:
             return None
         return sum(b["c"] for b in list(bars)[-n:]) / n
+
+    def _avg_vol_prev3(self) -> float:
+        if len(self.bars_1m) < 4:
+            return 0.0
+        prev3 = list(self.bars_1m)[-4:-1]
+        return sum(b["v"] for b in prev3) / 3
 
     def _is_5m_bullish(self, price: float) -> bool:
         if self.vwap <= 0 or price < self.vwap:
@@ -241,18 +261,14 @@ class StockTracker:
         return ma5 is not None and price >= ma5
 
     def _check_1m_entry(self, bar: dict, ts: datetime) -> str | None:
-        now_ts = ts.timestamp()
-        if now_ts - self.last_alert_ts["ENTRY"] < COOLDOWN_SEC:
-            return None
-        if len(self.bars_1m) < 5:
+        if not self._cooldown_ok("ENTRY", ts) or len(self.bars_1m) < 5:
             return None
 
         c, o, l, v = bar["c"], bar["o"], bar["l"], bar["v"]
         if not self._is_5m_bullish(c):
             return None
 
-        prev3 = list(self.bars_1m)[-4:-1]
-        avg_v3 = sum(b["v"] for b in prev3) / 3
+        avg_v3 = self._avg_vol_prev3()
         if not (c > o and avg_v3 > 0 and v >= avg_v3 * VOL_SURGE_RATIO):
             return None
 
@@ -262,7 +278,7 @@ class StockTracker:
 
         lots, budget, stop_price = calc_risk_plan(c)
         self.in_alert_watch = True
-        self.last_alert_ts["ENTRY"] = now_ts
+        self.last_alert_ts["ENTRY"] = ts.timestamp()
 
         return (
             f"🟢 **【符合進場訊號】{self.display_name}**\n"
@@ -272,11 +288,59 @@ class StockTracker:
             f"📌 紀律提醒：成交 30 秒內掛觸價停損，獲利後切回 **5分K** 守 5MA！"
         )
 
+    def _check_volume_spike(self, bar: dict, ts: datetime) -> str | None:
+        """量價急拉提醒：單分爆量（>=2.0x）且急拉幅度達標"""
+        if not self._cooldown_ok("SPIKE", ts) or len(self.bars_1m) < 5:
+            return None
+
+        c, o, v = bar["c"], bar["o"], bar["v"]
+        prev_c = list(self.bars_1m)[-2]["c"]
+        avg_v3 = self._avg_vol_prev3()
+        if avg_v3 <= 0 or v < avg_v3 * VOL_SPIKE_RATIO or c <= o:
+            return None
+
+        jump_pct = ((c - prev_c) / prev_c) * 100 if prev_c > 0 else 0.0
+        min_jump = 1.2 if c < 50 else 0.8
+        if jump_pct < min_jump:
+            return None
+
+        lots, budget, stop_price = calc_risk_plan(c)
+        self.last_alert_ts["SPIKE"] = ts.timestamp()
+
+        return (
+            f"⚡ **【量價急拉提醒】{self.display_name}**\n"
+            f"⏰ 時間：{ts.strftime('%H:%M')} | 現價：**{c}**（單分急拉 **+{jump_pct:.2f}%**）| VWAP：{self.vwap:.2f}\n"
+            f"📊 量能：單分成交量 **{v:,} 張**（前3分均量 **{v/avg_v3:.1f} 倍**）\n"
+            f"🛡️ 風控紅線（單日上限 -{DAILY_MAX_LOSS}）：建議上限 **{lots} 張**｜單筆預算 -{budget}｜硬停損參考 **{stop_price}**\n"
+            f"📌 紀律提醒：勿無腦追高，注意乖離與是否回測不破再切入！"
+        )
+
+    def _check_vwap_breakout(self, bar: dict, ts: datetime) -> str | None:
+        """突破 VWAP 提醒：前一根在 VWAP 下方，當根帶量收紅站上 VWAP"""
+        if not self._cooldown_ok("VWAP_BREAK", ts) or len(self.bars_1m) < 5 or self.vwap <= 0:
+            return None
+
+        c, o, v = bar["c"], bar["o"], bar["v"]
+        prev_c = list(self.bars_1m)[-2]["c"]
+        avg_v3 = self._avg_vol_prev3()
+
+        if prev_c <= self.vwap and c > self.vwap and c > o and avg_v3 > 0 and v >= avg_v3 * VOL_SURGE_RATIO:
+            lots, budget, stop_price = calc_risk_plan(c)
+            self.last_alert_ts["VWAP_BREAK"] = ts.timestamp()
+
+            return (
+                f"📈 **【突破 VWAP 提醒】{self.display_name}**\n"
+                f"⏰ 時間：{ts.strftime('%H:%M')} | 現價：**{c}** 站上 VWAP (**{self.vwap:.2f}**)\n"
+                f"📊 量能：帶量收紅（量比 **{v/avg_v3:.1f}x**）\n"
+                f"🛡️ 風控紅線（單日上限 -{DAILY_MAX_LOSS}）：建議上限 **{lots} 張**｜單筆預算 -{budget}｜硬停損參考 **{stop_price}**\n"
+                f"📌 紀律提醒：留意是否回測 VWAP 守穩，若跌破 VWAP 勿硬扛！"
+            )
+        return None
+
     def _check_5m_exit(self, bar: dict, ts: datetime) -> str | None:
         if not self.in_alert_watch:
             return None
-        now_ts = ts.timestamp()
-        if now_ts - self.last_alert_ts["EXIT"] < COOLDOWN_SEC:
+        if not self._cooldown_ok("EXIT", ts):
             return None
 
         ma5 = self._ma(self.bars_5m, 5)
@@ -286,7 +350,7 @@ class StockTracker:
         if bar["c"] < ma5:
             if self.pos_entry is None:
                 self.in_alert_watch = False
-            self.last_alert_ts["EXIT"] = now_ts
+            self.last_alert_ts["EXIT"] = ts.timestamp()
             return (
                 f"🟠 **【5分K 移動停利／轉弱警示】{self.display_name}**\n"
                 f"⏰ 時間：{ts.strftime('%H:%M')} | 5分K收盤：**{bar['c']}** ＜ 5分K 5MA ({ma5:.2f})\n"
@@ -353,7 +417,7 @@ def run_monitor() -> None:
     watch_display = "、".join(t.display_name for t in trackers.values())
     post_discord(
         f"🔔 **台股當沖盤中監控啟動**\n"
-        f"監控標的（進場訊號）：{watch_display}\n"
+        f"監控標的（進場／急拉／突破VWAP）：{watch_display}\n"
         f"單日風控紅線：**-{DAILY_MAX_LOSS} 元**（百元股限 1 張／50元以下限 2 槍）"
         f"{pos_summary}"
     )
