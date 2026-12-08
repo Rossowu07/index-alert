@@ -12,13 +12,13 @@ on:
         default: false
         type: boolean
       side:
-        description: "【選填】持倉方向（long=做多先買後賣 / short=做空先賣後買）"
+        description: "【選填】持倉方向"
         required: false
-        default: "long"
+        default: "做多"
         type: choice
         options:
-          - long
-          - short
+          - 做多
+          - 放空
       pos_code:
         description: "【選填】已進場股票代號（例：2344；上櫃請填 otc_8069.tw）"
         required: false
