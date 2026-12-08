@@ -1,10 +1,13 @@
 import os
 import sys
+import json
 import time
 from datetime import datetime, time as dtime
 from collections import deque
 from zoneinfo import ZoneInfo
 import requests
+import gspread
+from google.oauth2.service_account import Credentials
 
 TZ = ZoneInfo("Asia/Taipei")
 
@@ -21,6 +24,8 @@ STOCK_NAMES = {
 }
 
 POLL_SEC = 5
+SHEET_POLL_SEC = 30        # 每 30 秒熱同步一次 Google Sheets 持倉表
+POS_SHEET_TAB = "daytrade_pos"
 STALE_SEC = 90
 START_TIME = dtime(9, 0)
 END_TIME = dtime(13, 25)
@@ -45,8 +50,8 @@ def extract_code(ex_ch: str) -> str:
 
 
 def normalize_ex_ch(raw_code: str) -> str:
-    """將 2344 轉為 tse_2344.tw；若已帶 tse_/otc_ 前綴則保留"""
-    s = raw_code.strip()
+    """將 2344 轉為 tse_2344.tw；上櫃請填 otc_8069.tw"""
+    s = str(raw_code).replace(".0", "").strip()
     if not s:
         return ""
     if "_" in s and s.endswith(".tw"):
@@ -102,6 +107,34 @@ def calc_risk_plan(price: float, custom_lots: int | None = None) -> tuple[int, i
     return lots, budget, stop_price
 
 
+def init_gsheet_tab():
+    """連線 Google Sheets 並取得（或自動建立）daytrade_pos 分頁"""
+    sa_raw = os.getenv("GCP_SERVICE_ACCOUNT", "").strip()
+    sheet_url = os.getenv("SHEET_URL", "").strip()
+    if not sa_raw or not sheet_url:
+        print("[INFO] 未設定 GCP_SERVICE_ACCOUNT 或 SHEET_URL，僅啟用觀察清單監控。")
+        return None
+    try:
+        info = json.loads(sa_raw)
+        scopes = [
+            "https://www.googleapis.com/auth/spreadsheets",
+            "https://www.googleapis.com/auth/drive",
+        ]
+        creds = Credentials.from_service_account_info(info, scopes=scopes)
+        gc = gspread.authorize(creds)
+        sh = gc.open_by_url(sheet_url)
+        try:
+            ws = sh.worksheet(POS_SHEET_TAB)
+        except gspread.WorksheetNotFound:
+            ws = sh.add_worksheet(title=POS_SHEET_TAB, rows=50, cols=4)
+            ws.append_row(["代號", "進場價", "張數", "狀態"])
+            print(f"[INFO] 已自動建立分頁：{POS_SHEET_TAB}")
+        return ws
+    except Exception as e:
+        print(f"[WARN] Google Sheets 連線失敗，降級為純觀察清單監控: {e}")
+        return None
+
+
 class StockTracker:
     def __init__(self, ex_ch: str):
         self.ex_ch = ex_ch
@@ -111,13 +144,11 @@ class StockTracker:
         self.vwap_pv = 0.0
         self.vwap_v = 0.0
 
-        # 1分K與5分K狀態
         self.cur_1m = None
         self.bars_1m = deque(maxlen=60)
         self.cur_5m = None
         self.bars_5m = deque(maxlen=60)
 
-        # 持倉監控狀態
         self.pos_entry: float | None = None
         self.pos_lots: int = 0
         self.pos_budget: int = DAILY_MAX_LOSS
@@ -135,7 +166,16 @@ class StockTracker:
         self.pos_lots, self.pos_budget, self.pos_stop_price = calc_risk_plan(entry_price, lots)
         self.pos_tp1_price = round(entry_price * 1.015, 2)
         self.pos_breakeven = round(entry_price * 1.003, 2)
+        self.tp1_notified = False
+        self.stop_notified = False
         self.in_alert_watch = True
+
+    def clear_position(self) -> None:
+        self.pos_entry = None
+        self.pos_lots = 0
+        self.tp1_notified = False
+        self.stop_notified = False
+        self.in_alert_watch = False
 
     @property
     def display_name(self) -> str:
@@ -150,11 +190,9 @@ class StockTracker:
             self.name = name.strip()
         alerts = []
 
-        # 1. 指定持倉即時價位風控檢查（每 5 秒）
         if self.pos_entry is not None:
             alerts.extend(self._check_position_realtime(price, ts))
 
-        # 計算增量成交量（張）
         delta_vol = 0 if self.prev_cum_vol is None else max(cum_vol - self.prev_cum_vol, 0)
         self.prev_cum_vol = cum_vol
 
@@ -162,7 +200,7 @@ class StockTracker:
             self.vwap_pv += price * delta_vol
             self.vwap_v += delta_vol
 
-        # 2. 1分K 聚合與進場訊號檢查
+        # 1分K 聚合
         m1_key = ts.strftime("%H:%M")
         if self.cur_1m is None:
             self.cur_1m = {"k": m1_key, "o": price, "h": price, "l": price, "c": price, "v": delta_vol}
@@ -179,7 +217,7 @@ class StockTracker:
             self.cur_1m["c"] = price
             self.cur_1m["v"] += delta_vol
 
-        # 3. 5分K 聚合與移動停利檢查
+        # 5分K 聚合
         m5_bucket = (ts.minute // 5) * 5
         m5_key = f"{ts.hour:02d}:{m5_bucket:02d}"
         if self.cur_5m is None:
@@ -205,7 +243,6 @@ class StockTracker:
         fee_tax = (self.pos_entry + price) * 500 * self.pos_lots * FEE_TAX_RATE
         net_pnl = round(gross_pnl - fee_tax)
 
-        # 觸及硬停損紅線
         if not self.stop_notified and (price <= self.pos_stop_price or net_pnl <= -self.pos_budget):
             self.stop_notified = True
             alerts.append(
@@ -215,14 +252,13 @@ class StockTracker:
                 f"🛑 **紀律執行**：立刻確認停損平倉！若今日累計虧損達 -{DAILY_MAX_LOSS} 元請直接關機。"
             )
 
-        # 觸及 +1.5% 分批停利
         if not self.tp1_notified and price >= self.pos_tp1_price:
             self.tp1_notified = True
             alerts.append(
                 f"🟡 **【達 +1.5% 停利目標】{self.display_name}**\n"
                 f"⏰ 時間：{ts.strftime('%H:%M:%S')} | 現價：**{price}**（進場 {self.pos_entry} × {self.pos_lots} 張）\n"
                 f"💰 預估淨獲利：**+{net_pnl:,} 元**\n"
-                f"📌 **紀律提醒**：2 張以上可先出一半鎖利，剩餘部位停損移至保本價 **{self.pos_breakeven}**，切回 5分K 守 5MA！"
+                f"📌 **紀律提醒**：2 張以上先出一半鎖利，剩餘部位停損移至保本價 **{self.pos_breakeven}**，切回 5分K 守 5MA！"
             )
         return alerts
 
@@ -269,7 +305,7 @@ class StockTracker:
             f"⏰ 時間：{ts.strftime('%H:%M')} | 現價：**{c}** | VWAP：{self.vwap:.2f}\n"
             f"📊 訊號：5分K站穩多方 ＋ 1分K回測支撐出量轉強（量比 {v/avg_v3:.1f}x）\n"
             f"🛡️ 風控紅線（單日上限 -{DAILY_MAX_LOSS}）：建議上限 **{lots} 張**｜單筆預算 -{budget}｜硬停損參考 **{stop_price}**\n"
-            f"📌 紀律提醒：成交 30 秒內掛觸價停損，獲利後切回 **5分K** 守 5MA！"
+            f"📌 紀律提醒：成交 30 秒內掛觸價停損，並至試算表填單啟動即時盯盤！"
         )
 
     def _check_5m_exit(self, bar: dict, ts: datetime) -> str | None:
@@ -295,6 +331,53 @@ class StockTracker:
         return None
 
 
+def sync_positions_from_sheet(ws, trackers: dict[str, StockTracker], ex_ch_list: list[str]) -> None:
+    """熱同步 Google Sheets 持倉，不中斷 K 棒累積"""
+    if ws is None:
+        return
+    try:
+        records = ws.get_all_records()
+    except Exception as e:
+        print(f"[WARN] 讀取 Google Sheets 失敗: {e}")
+        return
+
+    active_map: dict[str, tuple[float, int]] = {}
+    for row in records:
+        status = str(row.get("狀態", "")).strip()
+        if status == "已平倉":
+            continue
+        code = normalize_ex_ch(row.get("代號", ""))
+        price_raw = str(row.get("進場價", "")).strip()
+        lots_raw = str(row.get("張數", "1")).strip() or "1"
+        if not code or not price_raw:
+            continue
+        try:
+            active_map[code] = (float(price_raw), max(int(float(lots_raw)), 1))
+        except ValueError:
+            continue
+
+    # 新增或更新持倉
+    for code, (entry_p, lots) in active_map.items():
+        if code not in trackers:
+            ex_ch_list.append(code)
+            trackers[code] = StockTracker(code)
+        t = trackers[code]
+        if t.pos_entry != entry_p or t.pos_lots != lots:
+            t.set_position(entry_p, lots)
+            post_discord(
+                f"🎯 **【已載入持倉監控】{t.display_name}**（不斷線熱更新）\n"
+                f"📥 進場價：**{entry_p}** × **{t.pos_lots} 張**\n"
+                f"   ├ 🔴 硬停損參考：**{t.pos_stop_price}**（預算 -{t.pos_budget} 元）\n"
+                f"   └ 🟡 +1.5% 停利：**{t.pos_tp1_price}**（保本價 {t.pos_breakeven}）"
+            )
+
+    # 解除已平倉或已刪除之持倉
+    for code, t in trackers.items():
+        if t.pos_entry is not None and code not in active_map:
+            t.clear_position()
+            post_discord(f"✅ **【已解除持倉監控】{t.display_name}**（試算表已平倉或清除）")
+
+
 def create_mis_session() -> requests.Session:
     sess = requests.Session()
     sess.headers.update({"User-Agent": "Mozilla/5.0"})
@@ -312,50 +395,25 @@ def fetch_mis(sess: requests.Session, ex_ch_list: list[str]) -> list[dict]:
     return r.json().get("msgArray", [])
 
 
-def build_trackers() -> tuple[list[str], dict[str, StockTracker], str]:
+def run_monitor() -> None:
     raw_list = os.getenv("DAYTRADE_WATCHLIST", DEFAULT_WATCHLIST)
     ex_ch_list = [normalize_ex_ch(x) for x in raw_list.split(",") if x.strip()]
-
-    pos_code = normalize_ex_ch(os.getenv("POS_CODE", ""))
-    pos_price_str = os.getenv("POS_ENTRY_PRICE", "").strip()
-    pos_lots_str = os.getenv("POS_LOTS", "1").strip()
-
-    if pos_code and pos_code not in ex_ch_list:
-        ex_ch_list.append(pos_code)
-
     trackers = {code: StockTracker(code) for code in ex_ch_list}
-    pos_summary = ""
 
-    if pos_code and pos_price_str:
-        try:
-            entry_p = float(pos_price_str)
-            lots = int(pos_lots_str or "1")
-            t = trackers[pos_code]
-            t.set_position(entry_p, lots)
-            pos_summary = (
-                f"\n🎯 **已啟用指定持倉監控**：{t.display_name}｜進場 **{entry_p}** × **{t.pos_lots} 張**\n"
-                f"   ├ 硬停損參考：**{t.pos_stop_price}**（預算 -{t.pos_budget}）\n"
-                f"   └ +1.5% 停利：**{t.pos_tp1_price}**（保本價 {t.pos_breakeven}）"
-            )
-        except ValueError:
-            pos_summary = "\n⚠️ 持倉參數格式錯誤，已略過持倉監控（僅維持觀察清單監控）。"
-
-    return ex_ch_list, trackers, pos_summary
-
-
-def run_monitor() -> None:
-    ex_ch_list, trackers, pos_summary = build_trackers()
+    ws = init_gsheet_tab()
     sess = create_mis_session()
     empty_streak = 0
     got_any_data = False
     first_try_ts = None
+    last_sheet_sync = 0.0
 
     watch_display = "、".join(t.display_name for t in trackers.values())
+    sheet_status = f"已連線 `{POS_SHEET_TAB}`（每 {SHEET_POLL_SEC} 秒熱同步）" if ws else "未啟用（僅監控觀察清單）"
     post_discord(
         f"🔔 **台股當沖盤中監控啟動**\n"
         f"監控標的（進場訊號）：{watch_display}\n"
+        f"持倉熱同步：{sheet_status}\n"
         f"單日風控紅線：**-{DAILY_MAX_LOSS} 元**（百元股限 1 張／50元以下限 2 槍）"
-        f"{pos_summary}"
     )
 
     while True:
@@ -369,6 +427,11 @@ def run_monitor() -> None:
 
         if first_try_ts is None:
             first_try_ts = time.time()
+
+        # 每 30 秒熱同步 Google Sheets 持倉
+        if time.time() - last_sheet_sync >= SHEET_POLL_SEC:
+            sync_positions_from_sheet(ws, trackers, ex_ch_list)
+            last_sheet_sync = time.time()
 
         try:
             rows = fetch_mis(sess, ex_ch_list)
@@ -417,14 +480,14 @@ def run_monitor() -> None:
 
 if __name__ == "__main__":
     if "--test" in sys.argv:
-        _, trackers, pos_summary = build_trackers()
+        ws = init_gsheet_tab()
+        raw_list = os.getenv("DAYTRADE_WATCHLIST", DEFAULT_WATCHLIST)
+        ex_ch_list = [normalize_ex_ch(x) for x in raw_list.split(",") if x.strip()]
+        trackers = {code: StockTracker(code) for code in ex_ch_list}
         watch_display = "、".join(t.display_name for t in trackers.values())
-        lots, budget, stop = calc_risk_plan(100.0)
-        post_discord(
-            f"✅ **當沖監控測試訊息**\n"
-            f"監控標的：{watch_display}\n"
-            f"100元標的風控試算 → 上限 {lots} 張｜預算 -{budget}｜硬停損 {stop}"
-            f"{pos_summary}"
-        )
+        sheet_msg = f"✅ Google Sheets `{POS_SHEET_TAB}` 連線成功" if ws else "⚠️ 未偵測到 Google Sheets 設定"
+        post_discord(f"✅ **當沖監控測試訊息**\n監控標的：{watch_display}\n試算表狀態：{sheet_msg}")
+        if ws:
+            sync_positions_from_sheet(ws, trackers, ex_ch_list)
         sys.exit(0)
     run_monitor()
