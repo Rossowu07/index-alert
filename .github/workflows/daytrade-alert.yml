@@ -2,7 +2,7 @@ name: daytrade-alert
 
 on:
   schedule:
-    # 週一至週五 UTC 00:15 = 台灣時間 08:15（自動啟動觀察清單進場訊號監控）
+    # 週一至週五 UTC 00:15 = 台灣時間 08:15（自動啟動多空雙向監控）
     - cron: "15 0 * * 1-5"
   workflow_dispatch:
     inputs:
@@ -11,6 +11,14 @@ on:
         required: false
         default: false
         type: boolean
+      side:
+        description: "【選填】持倉方向（long=做多先買後賣 / short=做空先賣後買）"
+        required: false
+        default: "long"
+        type: choice
+        options:
+          - long
+          - short
       pos_code:
         description: "【選填】已進場股票代號（例：2344；上櫃請填 otc_8069.tw）"
         required: false
@@ -29,7 +37,6 @@ on:
 
 concurrency:
   group: daytrade-alert
-  # 盤中手動輸入進場價時，立刻取代原本 08:15 啟動的監控，不排隊等待
   cancel-in-progress: true
 
 jobs:
@@ -46,6 +53,7 @@ jobs:
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
           DAYTRADE_WATCHLIST: "tse_2344.tw,tse_2303.tw,tse_2409.tw,tse_3037.tw"
+          POS_SIDE: ${{ inputs.side }}
           POS_CODE: ${{ inputs.pos_code }}
           POS_ENTRY_PRICE: ${{ inputs.entry_price }}
           POS_LOTS: ${{ inputs.lots }}
