@@ -52,6 +52,7 @@ jobs:
       - name: Run Daytrade Monitor
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          POS_SHEET_CSV_URL: $ {{ secrets.POS_SHEET_CSV_URL }}
           DAYTRADE_WATCHLIST: "tse_2344.tw,tse_2303.tw,tse_2409.tw,tse_3037.tw"
           POS_SIDE: ${{ inputs.side }}
           POS_CODE: ${{ inputs.pos_code }}
