@@ -637,6 +637,7 @@ def run_monitor() -> None:
     empty_streak = 0
     got_any_data = False
     first_try_ts = None
+    last_heartbeat_ts = 0.0 
 
     # 啟動時先同步一次試算表（若已有填寫持倉直接套用）
     hot_status = ""
@@ -716,7 +717,23 @@ def run_monitor() -> None:
                 alerts = trackers[code].update(row.get("n", ""), price, cum_vol, t_dt)
                 for msg in alerts:
                     post_discord(msg)
+                    if code in trackers:
+                alerts = trackers[code].update(row.get("n", ""), price, cum_vol, t_dt)
+                for msg in alerts:
+                    post_discord(msg)
 
+        if time.time() - last_heartbeat_ts >= HEARTBEAT_SEC:
+            last_heartbeat_ts = time.time()
+            summary = " | ".join(
+                f"{t.code}: 現價={t.cur_1m['c'] if t.cur_1m else '-'} VWAP={t.vwap:.2f} (1m:{len(t.bars_1m)}/5m:{len(t.bars_5m)})"
+                for t in trackers.values()
+            )
+            print(f"[HEARTBEAT {now.strftime('%H:%M:%S')}] {summary}", flush=True)
+
+        time.sleep(POLL_SEC)
+
+if __name__ == "__main__":
+    
         time.sleep(POLL_SEC)
 
 
