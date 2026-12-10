@@ -1,3 +1,5 @@
+import csv
+import io
 import os
 import sys
 import time
@@ -21,6 +23,7 @@ STOCK_NAMES = {
 }
 
 POLL_SEC = 5
+HOT_SYNC_SEC = 15          # 每 15 秒檢查一次 Google 試算表 CSV
 STALE_SEC = 90
 START_TIME = dtime(9, 0)
 END_TIME = dtime(13, 25)
@@ -47,12 +50,20 @@ def extract_code(ex_ch: str) -> str:
 
 def normalize_ex_ch(raw_code: str) -> str:
     """將 2344 轉為 tse_2344.tw；上櫃請填 otc_8069.tw"""
-    s = str(raw_code).strip()
+    s = str(raw_code or "").strip().lower()
     if not s:
         return ""
-    if "_" in s and s.endswith(".tw"):
-        return s
+    if s.startswith(("tse_", "otc_")):
+        return s if s.endswith(".tw") else f"{s}.tw"
     return f"tse_{s}.tw"
+
+
+def normalize_side(raw_side: str) -> str:
+    """將「做多 / 放空 / 做空」（或 long / short）統一轉為 'long' 或 'short'"""
+    s = (raw_side or "").strip().lower()
+    if s in ("放空", "做空", "空", "空單", "short"):
+        return "short"
+    return "long"
 
 
 def get_webhook_url() -> str:
@@ -111,6 +122,63 @@ def calc_risk_plan(
     return lots, budget, stop_price
 
 
+class PositionHotSync:
+    """從 Google 試算表公開 CSV 連結熱同步持倉，不中斷盤中 K 棒累積"""
+
+    def __init__(self, csv_url: str, interval_sec: int = HOT_SYNC_SEC):
+        self.csv_url = (csv_url or "").strip()
+        self.interval_sec = interval_sec
+        self.last_sync_ts = 0.0
+        self.current_pos: dict | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.csv_url)
+
+    def fetch_now(self) -> tuple[dict | None, bool, str | None]:
+        """立即抓取一次 CSV；回傳 (current_pos, changed, error_msg)"""
+        if not self.csv_url:
+            return self.current_pos, False, None
+
+        now = time.time()
+        self.last_sync_ts = now
+        try:
+            sep = "&" if "?" in self.csv_url else "?"
+            url = f"{self.csv_url}{sep}_t={int(now)}"
+            resp = requests.get(url, timeout=8)
+            resp.raise_for_status()
+            resp.encoding = "utf-8-sig"
+
+            rows = list(csv.DictReader(io.StringIO(resp.text)))
+            new_pos = None
+            if rows:
+                row = {str(k).strip().lower(): (v or "").strip() for k, v in rows[0].items() if k}
+                code = normalize_ex_ch(row.get("pos_code", ""))
+                price_str = row.get("entry_price", "")
+                lots_str = row.get("lots", "1")
+                if code and price_str:
+                    new_pos = {
+                        "side": normalize_side(row.get("side", "做多")),
+                        "code": code,
+                        "entry_price": float(price_str),
+                        "lots": max(int(float(lots_str or "1")), 1),
+                    }
+
+            changed = (new_pos != self.current_pos)
+            self.current_pos = new_pos
+            return self.current_pos, changed, None
+        except Exception as e:
+            return self.current_pos, False, str(e)
+
+    def sync_if_due(self) -> tuple[dict | None, bool]:
+        if not self.csv_url:
+            return self.current_pos, False
+        if (time.time() - self.last_sync_ts) < self.interval_sec:
+            return self.current_pos, False
+        pos, changed, err = self.fetch_now()
+        if err:
+            print(f"[HotSync] 讀取試算表失敗（維持原狀態）: {err}")
+        return pos, changed
 class StockTracker:
     def __init__(self, ex_ch: str):
         self.ex_ch = ex_ch
@@ -166,6 +234,18 @@ class StockTracker:
         self.stop_notified = False
         self.watch_side = self.pos_side
 
+    def clear_position(self) -> None:
+        self.pos_side = None
+        self.pos_entry = None
+        self.pos_lots = 0
+        self.pos_budget = DAILY_MAX_LOSS
+        self.pos_stop_price = 0.0
+        self.pos_tp1_price = 0.0
+        self.pos_breakeven = 0.0
+        self.tp1_notified = False
+        self.stop_notified = False
+        self.watch_side = None
+
     @property
     def display_name(self) -> str:
         return f"{self.code} {self.name}".strip()
@@ -176,6 +256,7 @@ class StockTracker:
 
     def _cooldown_ok(self, key: str, ts: datetime) -> bool:
         return (ts.timestamp() - self.last_alert_ts[key]) >= COOLDOWN_SEC
+
     def update(self, name: str, price: float, cum_vol: int, ts: datetime) -> list[str]:
         if name and name != self.ex_ch:
             self.name = name.strip()
@@ -371,6 +452,7 @@ class StockTracker:
                 f"📌 紀律提醒：留意回測 VWAP 守穩再確認多方！"
             )
         return None
+
     # === 空方反邏輯訊號群 ===
     def _check_1m_short_entry(self, bar: dict, ts: datetime) -> str | None:
         if not self._cooldown_ok("SHORT_ENTRY", ts) or len(self.bars_1m) < 5:
@@ -469,8 +551,6 @@ class StockTracker:
                 f"📌 紀律提醒：空方動能轉弱，依守則執行空單回補停利，嚴禁硬扛軋空！"
             )
         return None
-
-
 def create_mis_session() -> requests.Session:
     sess = requests.Session()
     sess.headers.update({"User-Agent": "Mozilla/5.0"})
@@ -488,12 +568,32 @@ def fetch_mis(sess: requests.Session, ex_ch_list: list[str]) -> list[dict]:
     return r.json().get("msgArray", [])
 
 
-def normalize_side(raw_side: str) -> str:
-    """將「做多 / 放空」（或 long / short）統一轉為 'long' 或 'short'"""
-    s = (raw_side or "").strip().lower()
-    if s in ("放空", "空", "空單", "short"):
-        return "short"
-    return "long"
+def apply_hot_position(
+    pos: dict | None,
+    ex_ch_list: list[str],
+    trackers: dict[str, StockTracker],
+) -> str:
+    """將熱同步取得的新持倉套用至 trackers，並回傳 Discord 通知文字"""
+    for t in trackers.values():
+        if t.pos_entry is not None:
+            t.clear_position()
+
+    if not pos:
+        return "✅ **【熱同步】試算表持倉已清空**，切回純觀察模式（K 棒與 5MA 持續累積中）。"
+
+    code = pos["code"]
+    if code not in trackers:
+        ex_ch_list.append(code)
+        trackers[code] = StockTracker(code)
+
+    t = trackers[code]
+    t.set_position(pos["entry_price"], pos["lots"], pos["side"])
+    side_tag = "放空" if pos["side"] == "short" else "做多"
+    return (
+        f"🔄 **【熱同步】已無縫接手【{side_tag}】持倉**：{t.display_name}｜進場 **{t.pos_entry}** × **{t.pos_lots} 張**\n"
+        f"   ├ 🚨 硬停損參考：**{t.pos_stop_price}**（預算 -{t.pos_budget}）\n"
+        f"   └ 💰 1.5% 停利：**{t.pos_tp1_price}**（保本價 {t.pos_breakeven}）｜K 棒與 5MA 不中斷"
+    )
 
 
 def build_trackers() -> tuple[list[str], dict[str, StockTracker], str]:
@@ -531,17 +631,29 @@ def build_trackers() -> tuple[list[str], dict[str, StockTracker], str]:
 
 def run_monitor() -> None:
     ex_ch_list, trackers, pos_summary = build_trackers()
+    hot_sync = PositionHotSync(os.getenv("POS_SHEET_CSV_URL", ""), interval_sec=HOT_SYNC_SEC)
     sess = create_mis_session()
     empty_streak = 0
     got_any_data = False
     first_try_ts = None
+
+    # 啟動時先同步一次試算表（若已有填寫持倉直接套用）
+    hot_status = ""
+    if hot_sync.enabled:
+        init_pos, _, err = hot_sync.fetch_now()
+        if err:
+            hot_status = f"\n⚠️ **Google 試算表熱同步連線異常**（將持續重試）：{err}"
+        elif init_pos:
+            hot_status = "\n" + apply_hot_position(init_pos, ex_ch_list, trackers)
+        else:
+            hot_status = "\n🔄 **Google 試算表熱同步已啟用**（每 15 秒檢查，盤中填單免重啟）"
 
     watch_display = "、".join(t.display_name for t in trackers.values())
     post_discord(
         f"🔔 **台股當沖多空雙向監控啟動**\n"
         f"監控標的（進場／急拉急殺／突破跌破VWAP）：{watch_display}\n"
         f"單日風控紅線：**-{DAILY_MAX_LOSS} 元**（百元股限 1 張／50元以下限 2 槍）"
-        f"{pos_summary}"
+        f"{pos_summary}{hot_status}"
     )
 
     while True:
@@ -552,6 +664,12 @@ def run_monitor() -> None:
         if now.time() >= END_TIME:
             post_discord("🏁 **13:25 收盤試撮前，當沖監控自動結束。** 請確認多空部位全數平倉或依計畫留倉。")
             break
+
+        # 盤中每 15 秒檢查 Google 試算表持倉變動
+        if hot_sync.enabled:
+            pos, pos_changed = hot_sync.sync_if_due()
+            if pos_changed:
+                post_discord(apply_hot_position(pos, ex_ch_list, trackers))
 
         if first_try_ts is None:
             first_try_ts = time.time()
@@ -603,7 +721,18 @@ def run_monitor() -> None:
 
 if __name__ == "__main__":
     if "--test" in sys.argv:
-        _, trackers, pos_summary = build_trackers()
+        ex_ch_list, trackers, pos_summary = build_trackers()
+        hot_sync = PositionHotSync(os.getenv("POS_SHEET_CSV_URL", ""))
+        hot_test = ""
+        if hot_sync.enabled:
+            pos, _, err = hot_sync.fetch_now()
+            if err:
+                hot_test = f"\n❌ **熱同步 CSV 讀取失敗**：{err}"
+            elif pos:
+                hot_test = "\n" + apply_hot_position(pos, ex_ch_list, trackers)
+            else:
+                hot_test = "\n✅ **熱同步 CSV 連線正常**（目前試算表第 2 列為空，純觀察模式）"
+
         watch_display = "、".join(t.display_name for t in trackers.values())
         l_lots, l_budget, l_stop = calc_risk_plan(100.0, side="long")
         s_lots, s_budget, s_stop = calc_risk_plan(100.0, side="short")
@@ -612,7 +741,7 @@ if __name__ == "__main__":
             f"監控標的：{watch_display}\n"
             f"100元多單風控 → 上限 {l_lots} 張｜預算 -{l_budget}｜硬停損 {l_stop}\n"
             f"100元空單風控 → 上限 {s_lots} 張｜預算 -{s_budget}｜硬停損 {s_stop}"
-            f"{pos_summary}"
+            f"{pos_summary}{hot_test}"
         )
         sys.exit(0)
     run_monitor()
