@@ -33,9 +33,10 @@ NODATA_WAIT_SEC = 120
 # 風控與訊號參數
 DAILY_MAX_LOSS = 1500
 FEE_TAX_RATE = 0.0025      # 手續費(約3.5折) + 當沖證交稅(0.15%) ≈ 0.25%
-VOL_SURGE_RATIO = 1.5      # 1分K一般出量門檻：大於前3根均量 1.5 倍
-VOL_SPIKE_RATIO = 2.0      # 1分K急拉/急殺爆量門檻：大於前3根均量 2.0 倍
-COOLDOWN_SEC = 600         # 同股同訊號冷卻 10 分鐘
+VOL_SURGE_RATIO = 1.2      # 1分K一般出量門檻：放寬為前3根均量 1.2 倍（原 1.5）
+MA_PROXIMITY_PCT = 0.008   # 1分K回測/反彈貼近均線容許誤差：放寬至 0.8%（原 0.5%）
+HEARTBEAT_SEC = 300        # 每 5 分鐘在 Actions Log 印出一次盤中心跳狀態
+
 EMPTY_RESET_LIMIT = 6      # 連續 6 次空資料主動重取 MIS Cookie
 
 
