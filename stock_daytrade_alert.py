@@ -717,10 +717,6 @@ def run_monitor() -> None:
                 alerts = trackers[code].update(row.get("n", ""), price, cum_vol, t_dt)
                 for msg in alerts:
                     post_discord(msg)
-                    if code in trackers:
-                alerts = trackers[code].update(row.get("n", ""), price, cum_vol, t_dt)
-                for msg in alerts:
-                    post_discord(msg)
 
         if time.time() - last_heartbeat_ts >= HEARTBEAT_SEC:
             last_heartbeat_ts = time.time()
@@ -730,10 +726,6 @@ def run_monitor() -> None:
             )
             print(f"[HEARTBEAT {now.strftime('%H:%M:%S')}] {summary}", flush=True)
 
-        time.sleep(POLL_SEC)
-
-if __name__ == "__main__":
-    
         time.sleep(POLL_SEC)
 
 
