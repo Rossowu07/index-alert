@@ -398,7 +398,7 @@ class StockTracker:
         if not (c > o and avg_v3 > 0 and v >= avg_v3 * VOL_SURGE_RATIO):
             return None
         ma_ref = self._ma(self.bars_5m, 5) or self._ma(self.bars_1m, 20)
-        if ma_ref is None or abs(l - ma_ref) / ma_ref > 0.005:
+        if ma_ref is None or abs(l - ma_ref) / ma_ref > MA_PROXIMITY_PCT:
             return None
 
         lots, budget, stop_price = calc_risk_plan(c, side="long")
@@ -465,7 +465,7 @@ class StockTracker:
         if not (c < o and avg_v3 > 0 and v >= avg_v3 * VOL_SURGE_RATIO):
             return None
         ma_ref = self._ma(self.bars_5m, 5) or self._ma(self.bars_1m, 20)
-        if ma_ref is None or abs(h - ma_ref) / ma_ref > 0.005:
+        if ma_ref is None or abs(h - ma_ref) / ma_ref > MA_PROXIMITY_PCT:
             return None
 
         lots, budget, stop_price = calc_risk_plan(c, side="short")
