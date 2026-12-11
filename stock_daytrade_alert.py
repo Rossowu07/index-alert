@@ -524,7 +524,7 @@ class StockTracker:
 
     # === 5分K 雙向移動停利 ===
     def _check_5m_exit(self, bar: dict, ts: datetime) -> str | None:
-        if self.watch_side is None:
+        if self.pos_entry is None or self.watch_side is None:
             return None
         if not self._cooldown_ok("EXIT", ts):
             return None
