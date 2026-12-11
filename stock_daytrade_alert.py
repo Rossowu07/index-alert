@@ -705,17 +705,23 @@ def run_monitor() -> None:
                 cum_vol = int(v)
             except ValueError:
                 continue
-
-            # 優先取成交價 z；若 MIS 回傳 "-" 則改取最佳買價 b 或賣價 a 補位
-            price_str = z
-            if price_str == "-":
-                b_str = row.get("b", "-")
-                a_str = row.get("a", "-")
-                if b_str and b_str != "-":
-                    price_str = b_str.split("_")[0]
-                elif a_str and a_str != "-":
-                    price_str = a_str.split("_")[0]
-            if not price_str or price_str == "-":
+            # 優先取成交價 z；若 MIS 回傳 "-" 或 0，則依序改取有效買價 b、賣價 a
+            price = 0.0
+            candidates = [
+                z,
+                row.get("b", "-").split("_")[0],
+                row.get("a", "-").split("_")[0],
+            ]
+            for c_str in candidates:
+                if c_str and c_str != "-":
+                    try:
+                        val = float(c_str)
+                        if val > 0:
+                            price = val
+                            break
+                    except ValueError:
+                        continue
+            if price <= 0:
                 continue
 
             try:
