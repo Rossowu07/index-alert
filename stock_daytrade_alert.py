@@ -831,6 +831,10 @@ def run_monitor() -> None:
                 for msg in alerts:
                     post_discord(msg)
 
+        if not closing_briefing_sent and got_any_data and (13, 20) <= (now.hour, now.minute) < (13, 25):
+            closing_briefing_sent = True
+            post_discord(build_closing_briefing(sess, trackers, now))
+
         if time.time() - last_heartbeat_ts >= HEARTBEAT_SEC:
             last_heartbeat_ts = time.time()
             summary = " | ".join(
