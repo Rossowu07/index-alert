@@ -734,7 +734,8 @@ def run_monitor() -> None:
     empty_streak = 0
     got_any_data = False
     first_try_ts = None
-    last_heartbeat_ts = 0.0 
+    last_heartbeat_ts = 0.0
+    closing_briefing_sent = False  # 👈 新增這一行
 
     # 啟動時先同步一次試算表（若已有填寫持倉直接套用）
     hot_status = ""
