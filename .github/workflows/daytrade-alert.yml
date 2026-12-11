@@ -1,9 +1,6 @@
 name: daytrade-alert
 
 on:
-  schedule:
-    # 週一至週五 UTC 00:15 = 台灣時間 08:15（自動啟動多空雙向監控）
-    - cron: "15 0 * * 1-5"
   workflow_dispatch:
     inputs:
       test:
