@@ -723,12 +723,7 @@ def run_monitor() -> None:
                         continue
             if price <= 0:
                 continue
-
-            try:
-                price = float(price_str)
-            except ValueError:
-                continue
-
+                
             if cum_vol > 0:
                 got_any_data = True
 
