@@ -699,20 +699,34 @@ def run_monitor() -> None:
         for row in rows:
             z = row.get("z", "-")
             v = row.get("v", "-")
-            t_str = row.get("t", "")
-            if z == "-" or v == "-" or not t_str:
+            if v == "-":
                 continue
             try:
-                price = float(z)
                 cum_vol = int(v)
-                t_dt = datetime.strptime(f"{now.strftime('%Y-%m-%d')} {t_str}", "%Y-%m-%d %H:%M:%S").replace(tzinfo=TZ)
             except ValueError:
                 continue
 
-            if abs((now - t_dt).total_seconds()) > STALE_SEC:
+            # 優先取成交價 z；若 MIS 回傳 "-" 則改取最佳買價 b 或賣價 a 補位
+            price_str = z
+            if price_str == "-":
+                b_str = row.get("b", "-")
+                a_str = row.get("a", "-")
+                if b_str and b_str != "-":
+                    price_str = b_str.split("_")[0]
+                elif a_str and a_str != "-":
+                    price_str = a_str.split("_")[0]
+            if not price_str or price_str == "-":
                 continue
 
-            got_any_data = True
+            try:
+                price = float(price_str)
+            except ValueError:
+                continue
+
+            if cum_vol > 0:
+                got_any_data = True
+
+            t_dt = now
             code = f"{row.get('ex', 'tse')}_{row.get('c', '')}.tw"
             if code in trackers:
                 alerts = trackers[code].update(row.get("n", ""), price, cum_vol, t_dt)
