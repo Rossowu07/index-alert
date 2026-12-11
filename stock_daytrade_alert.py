@@ -630,7 +630,103 @@ def build_trackers() -> tuple[list[str], dict[str, StockTracker], str]:
 
     return ex_ch_list, trackers, pos_summary
 
+def _safe_float(val, default: float = 0.0) -> float:
+    try:
+        v = float(str(val).split("_")[0])
+        return v if v > 0 else default
+    except (ValueError, TypeError):
+        return default
 
+
+def build_closing_briefing(sess: requests.Session, trackers: dict, now: datetime) -> str:
+    """13:20 資訊收執後，彙整大盤與監控個股趨勢及 13:25-13:30 預估收盤區間（3-5 句簡報）。"""
+    sentences = []
+
+    # 1. 大盤加權指數
+    try:
+        idx_rows = fetch_mis(sess, ["tse_t00.tw"])
+        row = idx_rows[0] if idx_rows else {}
+        idx_c = _safe_float(row.get("z")) or _safe_float(row.get("o"))
+        idx_y = _safe_float(row.get("y"))
+        idx_h = _safe_float(row.get("h"), idx_c)
+        idx_l = _safe_float(row.get("l"), idx_c)
+        if idx_c > 0 and idx_y > 0:
+            chg = idx_c - idx_y
+            chg_pct = chg / idx_y * 100
+            pos_pct = (idx_c - idx_l) / (idx_h - idx_l) if idx_h > idx_l else 0.5
+            if chg_pct >= 0.3 and pos_pct >= 0.6:
+                idx_trend = "偏多收高"
+                low_est, high_est = idx_c * 0.999, idx_c * 1.002
+            elif chg_pct <= -0.3 and pos_pct <= 0.4:
+                idx_trend = "偏空收低"
+                low_est, high_est = idx_c * 0.998, idx_c * 1.001
+            else:
+                idx_trend = "區間震盪"
+                low_est, high_est = idx_c * 0.9985, idx_c * 1.0015
+            sentences.append(
+                f"1️⃣ 大盤加權現報 **{idx_c:,.1f}**（{chg:+.1f} / {chg_pct:+.2f}%），"
+                f"處日內 {pos_pct*100:.0f}% 位階呈**{idx_trend}**，預估 13:25–13:30 收在 **{low_est:,.0f}～{high_est:,.0f}**。"
+            )
+        else:
+            sentences.append("1️⃣ 大盤加權 13:20 即時報價暫缺，以下僅就監控個股進行尾盤研判。")
+    except Exception as e:
+        print(f"[WARN] 13:20 大盤抓取失敗: {e}", flush=True)
+        sentences.append("1️⃣ 大盤加權 13:20 查詢異常，以下僅就監控個股進行尾盤研判。")
+
+    # 2. 監控個股多空分組與預估收盤區間
+    bulls, bears, flats, holdings = [], [], [], []
+    for t in trackers.values():
+        c = t.cur_1m["c"] if t.cur_1m else (t.bars_1m[-1]["c"] if t.bars_1m else 0.0)
+        if c <= 0:
+            continue
+        ma5 = t._ma(t.bars_5m, 5) or t.vwap or c
+        vwap = t.vwap if t.vwap > 0 else c
+
+        # 以近 6 根 5 分 K（約 30 分鐘）平均震幅推算最後 5 分鐘波動，限制在 0.3%～0.8%
+        recent_5m = list(t.bars_5m)[-6:]
+        if recent_5m:
+            avg_rng = sum(b["h"] - b["l"] for b in recent_5m) / len(recent_5m)
+            half_band = max(c * 0.003, min(avg_rng * 0.8, c * 0.008))
+        else:
+            half_band = c * 0.004
+
+        if c >= vwap and c >= ma5:
+            lo, hi = round(c - half_band * 0.6, 2), round(c + half_band, 2)
+            bulls.append(f"{t.display_name}（現 {c:.2f}，估 {lo:.2f}～{hi:.2f}）")
+        elif c <= vwap and c <= ma5:
+            lo, hi = round(c - half_band, 2), round(c + half_band * 0.6, 2)
+            bears.append(f"{t.display_name}（現 {c:.2f}，估 {lo:.2f}～{hi:.2f}）")
+        else:
+            lo, hi = round(c - half_band * 0.8, 2), round(c + half_band * 0.8, 2)
+            flats.append(f"{t.display_name}（現 {c:.2f}，估 {lo:.2f}～{hi:.2f}）")
+
+        if t.pos_entry is not None:
+            side_txt = "放空" if t.pos_side == "short" else "做多"
+            holdings.append(f"{t.display_name}（{side_txt}成本 {t.pos_entry}）")
+
+    num = 2
+    if bulls:
+        sentences.append(f"{num}️⃣ **偏多收高**（站穩 VWAP＋5分K 5MA）：{'、'.join(bulls)}。")
+        num += 1
+    if bears:
+        sentences.append(f"{num}️⃣ **偏空收低**（壓在 VWAP＋5分K 5MA 下）：{'、'.join(bears)}。")
+        num += 1
+    if flats:
+        sentences.append(f"{num}️⃣ **尾盤震盪**（均線與 VWAP 糾結）：{'、'.join(flats)}。")
+        num += 1
+
+    # 3. 尾盤紀律提醒
+    if holdings:
+        sentences.append(
+            f"📌 **尾盤紀律**：目前持有 {'、'.join(holdings)}，請於 13:25 試撮前確認平倉或留倉計畫。"
+        )
+    else:
+        sentences.append(
+            "📌 **尾盤紀律**：目前空手觀察，13:20 後不追最後 5 分鐘急拉急殺，靜待 13:25 收盤定價。"
+        )
+
+    return f"📊 **【13:20 尾盤趨勢與收盤區間簡報】**（{now.strftime('%H:%M')}）\n" + "\n".join(sentences)
+    
 def run_monitor() -> None:
     ex_ch_list, trackers, pos_summary = build_trackers()
     hot_sync = PositionHotSync(os.getenv("POS_SHEET_CSV_URL", ""), interval_sec=HOT_SYNC_SEC)
