@@ -793,7 +793,10 @@ def run_monitor() -> None:
             continue
 
         empty_streak = 0
+        today_str = now.strftime("%Y%m%d")
         for row in rows:
+            if row.get("d", "") != today_str:
+                continue
             z = row.get("z", "-")
             v = row.get("v", "-")
             if v == "-":
