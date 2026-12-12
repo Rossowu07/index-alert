@@ -728,6 +728,10 @@ def build_closing_briefing(sess: requests.Session, trackers: dict, now: datetime
     return f"📊 **【13:20 尾盤趨勢與收盤區間簡報】**（{now.strftime('%H:%M')}）\n" + "\n".join(sentences)
     
 def run_monitor() -> None:
+    if datetime.now(TZ).weekday() >= 5:
+        print("[INFO] 今日為週末休市，監控直接結束。", flush=True)
+        return
+
     ex_ch_list, trackers, pos_summary = build_trackers()
     hot_sync = PositionHotSync(os.getenv("POS_SHEET_CSV_URL", ""), interval_sec=HOT_SYNC_SEC)
     sess = create_mis_session()
